@@ -737,6 +737,20 @@ impl<
             return Ok(());
         };
 
+        // A camera-initiated `End` ends the session on our side, whatever
+        // becomes of the request: free its slot now. The peer doesn't send
+        // `EndSession` for a session it's told is over, so the row would
+        // otherwise stay until the fabric is removed, and after `N_SESSIONS`
+        // of them every `ProvideOffer` fails with `ResourceExhausted`.
+        if matches!(work, OutboundWork::End { .. }) {
+            self.remove_session(session_id);
+            ctx.notify_attr_changed(
+                self.endpoint_id,
+                Self::CLUSTER.id,
+                AttributeId::CurrentSessions as _,
+            );
+        }
+
         // Pre-fetch any async-supplied request payload (SDPs for
         // Offer/Answer; the ICE-candidate snapshot is similarly
         // taken outside its own build closure further down). The
