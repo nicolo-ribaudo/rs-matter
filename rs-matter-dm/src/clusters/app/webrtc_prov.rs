@@ -519,6 +519,53 @@ struct SessionEntry {
 /// The WebRTC Transport Provider cluster handler.
 ///
 /// See the [module documentation](self) for the architecture and usage.
+/// A WebRTC session ID allocator, shared by the [`WebRtcProvHandler`]s of a
+/// node with more than one WebRTC-capable endpoint (e.g. several cameras).
+///
+/// WebRTC session IDs need to be unique across the node, not just within an
+/// endpoint: the `WebRTCTransportRequestor` commands a provider sends to the
+/// controller (`Answer`, `ICECandidates`, `End`, ...) carry the session ID
+/// but no provider endpoint, so the controller can only tell the sessions of a
+/// node apart by their IDs.
+///
+/// Pass the same instance to every handler of the node with
+/// [`WebRtcProvHandler::with_session_ids`].
+pub struct WebRtcSessionIds {
+    next: Mutex<Cell<u16>>,
+}
+
+impl WebRtcSessionIds {
+    /// Create a new allocator.
+    pub const fn new() -> Self {
+        Self {
+            next: Mutex::new(Cell::new(1)),
+        }
+    }
+
+    /// Return the next candidate ID (non-zero, wrapping).
+    fn next(&self) -> u16 {
+        self.next.lock(|n| next_session_id(n))
+    }
+}
+
+impl Default for WebRtcSessionIds {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Advance a session ID counter, returning its current value. Wraps around
+/// and skips zero (spec: a session ID MUST be non-zero).
+fn next_session_id(n: &Cell<u16>) -> u16 {
+    let candidate = n.get();
+    n.set(if candidate == u16::MAX {
+        1
+    } else {
+        candidate + 1
+    });
+    candidate
+}
+
 pub struct WebRtcProvHandler<
     'a,
     H: WebRtcHooks,
@@ -538,6 +585,7 @@ pub struct WebRtcProvHandler<
     removed: Mutex<RefCell<Vec<u16, N_SESSIONS>>>,
     removed_signal: Notification,
     next_id: Mutex<Cell<u16>>,
+    shared_ids: Option<&'a WebRtcSessionIds>,
 }
 
 impl<
@@ -579,7 +627,18 @@ impl<
             removed: Mutex::new(RefCell::new(Vec::new())),
             removed_signal: Notification::new(),
             next_id: Mutex::new(Cell::new(1)),
+            shared_ids: None,
         }
+    }
+
+    /// Allocate session IDs from `ids`, shared with the other handlers of
+    /// the node, rather than from a counter of this handler only.
+    ///
+    /// Needed when the node has more than one WebRTC-capable endpoint, as
+    /// session IDs must be unique across the node (see [`WebRtcSessionIds`]).
+    pub fn with_session_ids(mut self, ids: &'a WebRtcSessionIds) -> Self {
+        self.shared_ids = Some(ids);
+        self
     }
 
     /// The node ID of the peer that invoked a command.
@@ -650,19 +709,15 @@ impl<
     fn allocate_id(&self) -> u16 {
         self.sessions.lock(|cell| {
             let sessions = cell.borrow();
-            self.next_id.lock(|n| loop {
-                let candidate = n.get();
-                // Wrap and skip zero (spec: session ID MUST be non-zero).
-                let next = if candidate == u16::MAX {
-                    1
-                } else {
-                    candidate + 1
+            loop {
+                let candidate = match self.shared_ids {
+                    Some(ids) => ids.next(),
+                    None => self.next_id.lock(next_session_id),
                 };
-                n.set(next);
                 if candidate != 0 && !sessions.iter().any(|s| s.id == candidate) {
                     return candidate;
                 }
-            })
+            }
         })
     }
 
@@ -1206,4 +1261,25 @@ fn encode_session_struct<P: TLVBuilderParent>(
         .none()
         .fabric_index(Some(s.fab_idx))?
         .end()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_session_ids_are_unique_across_users() {
+        let ids = WebRtcSessionIds::new();
+        let a: [u16; 3] = core::array::from_fn(|_| ids.next());
+        let b: [u16; 3] = core::array::from_fn(|_| ids.next());
+        assert_eq!(a, [1, 2, 3]);
+        assert_eq!(b, [4, 5, 6]);
+    }
+
+    #[test]
+    fn session_ids_wrap_and_skip_zero() {
+        let n = Cell::new(u16::MAX);
+        assert_eq!(next_session_id(&n), u16::MAX);
+        assert_eq!(next_session_id(&n), 1);
+    }
 }
